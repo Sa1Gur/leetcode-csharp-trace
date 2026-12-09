@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LeetCode C# Trace
 // @namespace    https://leetcode.com/
-// @version      0.1.0
+// @version      0.1.1
 // @description  Enable C# trace calls on Run and disable them on Submit.
 // @match        https://leetcode.com/*
 // @run-at       document-start
@@ -18,7 +18,8 @@
         run: 'button[data-e2e-locator="console-run-button"]',
         submit: 'button[data-e2e-locator="console-submit-button"]',
     };
-    const codePane = '#editor .monaco-editor';
+    const actions = Object.keys(buttons);
+    const buttonSelector = 'button, [role="button"]';
     const traceLine = /^([\t ]*)(?:\/\/[\t ]*)?(\[System\.Diagnostics\.Conditional\("DEBUG"\)\][\t ]*\/\/[\t ]*lc-trace[\t ]*)$/;
     const helper = `static class c
 {
@@ -28,14 +29,69 @@
 }`;
     let pending = false;
 
-    function solutionEditor() {
-        if (!/^\/problems\/[^/]+(?:\/|$)/.test(location.pathname)) return null;
+    function isProblemPage() {
+        return /^\/problems\/[^/]+(?:\/|$)/.test(location.pathname);
+    }
 
-        const editors = unsafeWindow.monaco?.editor?.getEditors?.() ?? [];
-        const candidates = editors.filter(editor =>
-            editor.getDomNode()?.matches(codePane) &&
-            editor.getModel()?.getLanguageId() === 'csharp');
-        return candidates.length === 1 ? candidates[0] : null;
+    function isVisible(element) {
+        return element.isConnected && element.getClientRects().length > 0 &&
+            window.getComputedStyle(element).visibility === 'visible';
+    }
+
+    function solutionEditor() {
+        const api = unsafeWindow.monaco?.editor;
+        if (!isProblemPage() || !api) return null;
+
+        const editors = Array.from(api.getEditors?.() ?? []);
+        const models = Array.from(api.getModels?.() ?? []);
+        const candidates = [];
+        for (const root of document.querySelectorAll('.monaco-editor')) {
+            if (!isVisible(root) || root.closest('.monaco-diff-editor') ||
+                root.getAttribute('aria-readonly') === 'true' ||
+                root.querySelector('[aria-readonly="true"]')) continue;
+
+            const editor = editors.find(candidate => candidate.getDomNode() === root);
+            const readOnly = api.EditorOption?.readOnly;
+            if (editor && readOnly !== undefined && editor.getOption(readOnly)) continue;
+
+            // Some layouts expose the model without its standalone editor instance.
+            const uri = root.getAttribute('data-uri');
+            const model = editor?.getModel() ?? models.find(candidate => candidate.uri.toString() === uri);
+            if (model?.getLanguageId() === 'csharp') candidates.push({ root, editor, model });
+        }
+
+        const desktop = candidates.filter(candidate => candidate.root.closest('#editor'));
+        const matching = desktop.length ? desktop : candidates;
+        return matching.length === 1 ? matching[0] : null;
+    }
+
+    function buttonAction(button) {
+        const knownAction = actions.find(action => button.matches(buttons[action]));
+        if (knownAction) return knownAction;
+
+        const label = (button.getAttribute('aria-label') || button.textContent).trim().toLowerCase();
+        if (label === 'run' || label === 'run code') return 'run';
+        if (label === 'submit') return 'submit';
+        return null;
+    }
+
+    function actionButton(action, root) {
+        const known = Array.from(document.querySelectorAll(buttons[action])).filter(isVisible);
+        if (known.length === 1) return known[0];
+
+        // A label alone is ambiguous. Find a single pair in the editor's surrounding panel.
+        for (let panel = root.parentElement; panel && panel !== document.body; panel = panel.parentElement) {
+            const run = [];
+            const submit = [];
+            for (const button of panel.querySelectorAll(buttonSelector)) {
+                if (!isVisible(button)) continue;
+                const candidate = buttonAction(button);
+                if (candidate === 'run') run.push(button);
+                if (candidate === 'submit') submit.push(button);
+            }
+            if (run.length === 1 && submit.length === 1) return action === 'run' ? run[0] : submit[0];
+        }
+        return null;
     }
 
     function markedLines(model) {
@@ -48,14 +104,25 @@
         return lines;
     }
 
-    function edit(editor, line, startColumn, endColumn, text) {
-        editor.pushUndoStop();
-        const changed = editor.executeEdits('leetcode-csharp-trace', [{
+    function edit({ editor, model }, line, startColumn, endColumn, text) {
+        const operations = [{
             range: { startLineNumber: line, startColumn, endLineNumber: line, endColumn },
             text,
-        }]);
-        editor.pushUndoStop();
-        return changed;
+        }];
+        // Firefox's userscript world needs objects cloned into the page's compartment.
+        const edits = typeof cloneInto === 'function' ? cloneInto(operations, unsafeWindow) : operations;
+        if (editor) {
+            editor.pushUndoStop();
+            const changed = editor.executeEdits('leetcode-csharp-trace', edits);
+            editor.pushUndoStop();
+            return changed;
+        }
+
+        const version = model.getVersionId();
+        model.pushStackElement();
+        model.pushEditOperations(null, edits, null);
+        model.pushStackElement();
+        return model.getVersionId() !== version;
     }
 
     function report(message) {
@@ -66,11 +133,8 @@
         return button.disabled || button.getAttribute('aria-disabled') === 'true';
     }
 
-    function handleAction(event, action, button) {
-        const editor = solutionEditor();
-        const model = editor?.getModel();
-        if (!model) return;
-
+    function handleAction(event, action, button, solution) {
+        const { model } = solution;
         const lines = markedLines(model);
         if (lines.length === 0) return;
 
@@ -85,7 +149,7 @@
         const { line, original, indent, attribute } = lines[0];
         const prefix = action === 'run' ? '// ' : '';
         const next = `${indent}${prefix}${attribute}`;
-        if (original !== next && !edit(editor, line, 1, original.length + 1, next)) {
+        if (original !== next && !edit(solution, line, 1, original.length + 1, next)) {
             report('Could not switch the trace attribute.');
             return;
         }
@@ -98,13 +162,14 @@
         window.setTimeout(() => {
             try {
                 if (location.pathname !== path) return;
-                if (solutionEditor()?.getModel() !== model || model.getVersionId() !== version ||
+                const current = solutionEditor();
+                if (current?.model !== model || model.getVersionId() !== version ||
                     model.getLineContent(line) !== next) {
                     report('The editor changed. Click Run or Submit again.');
                     return;
                 }
 
-                const currentButton = document.querySelector(buttons[action]);
+                const currentButton = isVisible(button) ? button : actionButton(action, current.root);
                 if (!currentButton || disabled(currentButton)) {
                     report('The requested button is unavailable.');
                     return;
@@ -132,37 +197,41 @@
     window.addEventListener('click', event => {
         // The original button's scripted click proceeds without a second edit.
         if (!event.isTrusted || !(event.target instanceof Element)) return;
-        for (const [action, selector] of Object.entries(buttons)) {
-            const button = event.target.closest(selector);
-            if (button) {
-                handleAction(event, action, button);
-                return;
-            }
-        }
+        const button = event.target.closest(buttonSelector);
+        const action = button && buttonAction(button);
+        if (!action) return;
+
+        const solution = solutionEditor();
+        if (!solution || (!button.matches(buttons[action]) && actionButton(action, solution.root) !== button)) return;
+        handleAction(event, action, button, solution);
     }, true);
 
     window.addEventListener('keydown', event => {
         if (!event.isTrusted || event.isComposing || !(event.metaKey || event.ctrlKey)) return;
+        const solution = solutionEditor();
+        if (!solution) return;
         if (event.target instanceof Element &&
             event.target.closest('input, textarea, [contenteditable="true"]') &&
-            !event.target.closest('#editor')) return;
+            !solution.root.contains(event.target) && !event.target.closest('#editor')) return;
 
-        for (const [action, selector] of Object.entries(buttons)) {
-            const button = document.querySelector(selector);
+        for (const action of actions) {
+            const button = actionButton(action, solution.root);
             if (button && matchesShortcut(event, button)) {
-                handleAction(event, action, button);
+                handleAction(event, action, button, solution);
                 return;
             }
         }
     }, true);
 
     GM_registerMenuCommand('Insert C# trace helper', () => {
-        const editor = solutionEditor();
-        const model = editor?.getModel();
-        if (!model) {
-            report('Open a LeetCode problem in the C# editor first.');
+        const solution = solutionEditor();
+        if (!solution) {
+            if (!isProblemPage()) report('Open a LeetCode problem first.');
+            else if (!unsafeWindow.monaco?.editor) report('The page does not expose the Monaco editor yet. Open the Code panel and try again.');
+            else report('Could not identify one visible C# editor. Check that the Code panel is open and C# is selected.');
             return;
         }
+        const { model } = solution;
         if (markedLines(model).length) {
             report('The marked trace helper is already installed in this solution.');
             return;
@@ -175,7 +244,7 @@
         const line = model.getLineCount();
         const column = model.getLineMaxColumn(line);
         const separator = column === 1 ? '\n' : '\n\n';
-        if (!edit(editor, line, column, column, `${separator}${helper}\n`)) {
+        if (!edit(solution, line, column, column, `${separator}${helper}\n`)) {
             report('Could not insert the trace helper.');
         }
     });

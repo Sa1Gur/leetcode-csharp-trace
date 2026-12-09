@@ -35,7 +35,8 @@ For a quick example, use `target = 7` and `nums = [2,4,3]` in [209. Minimum Size
 
 ## Compatibility and limitations
 
-- The script targets `leetcode.com` problem pages with a single identifiable C# Monaco editor. It relies on page-provided Monaco access, button selectors, and the shortcuts advertised on those buttons. A site change can prevent interception and leave the native action active.
+- The script targets `leetcode.com` problem pages with a single identifiable C# Monaco editor. It uses LeetCode's button identifiers when available and can also recognize a unique Run and Submit pair near the editor. A layout without an identifiable editor or buttons can leave the native action active.
+- Version 0.1.0 failed to find the C# editor in two Android browser tests, including Firefox Nightly. The updated lookup and Firefox object cloning are covered by local tests. The updated script still needs a check on Android.
 - Use one marked attribute. On solutions without the marker, the controls follow LeetCode’s normal behavior. When the script intercepts a button, it waits one browser turn after editing before invoking that button.
 - Omission depends on `DEBUG` being absent. The manual `#if DEBUG` and `#if RELEASE` probes reported both symbols absent in Run and Submit. Compiler settings can change.
 - LeetCode allows diagnostic stdout for Run and recommends removing it before Submit. Other `Console.WriteLine` calls still execute as written. [LeetCode Help Center](https://support.leetcode.com/hc/en-us/articles/360011834194-Am-I-allowed-to-print-something-to-stdout)
@@ -49,7 +50,7 @@ node --check leetcode-csharp-trace.user.js
 node --test
 ```
 
-The browser fixture loads the actual userscript and exercises the menu, click and keyboard handlers, marker selection, double-click suppression, and cancellation when the editor changes. With the .NET 10 SDK installed, a compiler test runs the C# source captured by the simulated Run and Submit buttons. It checks both stdout and whether an argument expression runs. The compiler test is skipped when the SDK is unavailable.
+The browser fixture loads the actual userscript and exercises the menu, click and keyboard handlers, marker selection, double-click suppression, and cancellation when the editor changes. It also exercises mobile-style controls without desktop identifiers and a visible Monaco model without an editor instance. With the .NET 10 SDK installed, a compiler test runs the C# source captured by the simulated Run and Submit buttons. It checks both stdout and whether an argument expression runs. The compiler test is skipped when the SDK is unavailable.
 
 ## Live LeetCode status
 

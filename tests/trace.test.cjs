@@ -12,7 +12,8 @@ const helper = ['static class c', '{', marker, '    public static void w(params 
 const initial = ['public class Solution {}', '', ...helper].join('\r\n');
 const traced = initial.replace(marker, '    // ' + marker.trimStart());
 
-function fixture({ source = initial, language = 'csharp' } = {}) {
+function fixture({ source = initial, language = 'csharp', mobile = false, modelsOnly = false,
+    firefox = false, secondEditor = null, exposeMonaco = true } = {}) {
     let version = 1;
     let frameworkCode = source;
     let allowsEdits = true;
@@ -22,61 +23,132 @@ function fixture({ source = initial, language = 'csharp' } = {}) {
     const calls = [];
     const alerts = [];
     const edits = [];
+    let clones = 0;
     const location = { pathname: '/problems/two-sum/description/' };
     class Element {
+        constructor(selectors = [], attrs = {}, parentElement = null, visible = true) {
+            this.selectors = selectors;
+            this.attrs = attrs;
+            this.parentElement = parentElement;
+            this.visible = visible;
+            this.children = [];
+            this.isConnected = true;
+            parentElement?.children.push(this);
+        }
+
+        matches(selector) {
+            return this.selectors.includes(selector);
+        }
+
         closest(selector) {
-            return this.selector === selector ? this : null;
+            return this.matches(selector) ? this : this.parentElement?.closest(selector) ?? null;
+        }
+
+        getAttribute(name) {
+            return this.attrs[name] ?? null;
+        }
+
+        getClientRects() {
+            return this.visible ? [1] : [];
+        }
+
+        querySelectorAll(selector) {
+            return this.children.flatMap(child => [
+                ...(child.matches(selector) ? [child] : []),
+                ...child.querySelectorAll(selector),
+            ]);
+        }
+
+        querySelector(selector) {
+            return this.querySelectorAll(selector)[0] ?? null;
+        }
+
+        contains(element) {
+            return this === element || this.children.some(child => child.contains(element));
         }
     }
 
+    const body = new Element();
+    const panel = new Element(mobile ? [] : ['#editor'], {}, body);
+    const root = new Element(['.monaco-editor'], { 'data-uri': 'inmemory://model/1' }, panel);
     const model = {
+        uri: 'inmemory://model/1',
         getLanguageId: () => language,
         getLineCount: () => source.split(/\r?\n/).length,
         getLineContent: line => source.split(/\r?\n/)[line - 1],
         getLineMaxColumn: line => model.getLineContent(line).length + 1,
         getVersionId: () => version,
         getValue: () => source,
-    };
-    const editor = {
-        getDomNode: () => ({ matches: selector => selector === '#editor .monaco-editor' }),
-        getModel: () => model,
-        pushUndoStop() {},
-        executeEdits(name, [{ range, text }]) {
-            if (!allowsEdits) return false;
-            edits.push({ name, range, text });
-            const eol = source.includes('\r\n') ? '\r\n' : '\n';
-            const lines = source.split(/\r?\n/);
-            const index = range.startLineNumber - 1;
-            lines[index] = lines[index].slice(0, range.startColumn - 1) +
-                text.replace(/\n/g, eol) + lines[index].slice(range.endColumn - 1);
-            source = lines.join(eol);
-            version++;
-            // Model updates and the page's own snapshot are separate steps.
-            queue.push(() => { frameworkCode = source; });
-            return true;
+        pushStackElement() {},
+        pushEditOperations(_selections, operations) {
+            applyEdits('model', operations);
         },
     };
-    const editorApi = { getEditors: () => [editor] };
+
+    function applyEdits(name, [{ range, text }]) {
+        if (!allowsEdits) return false;
+        edits.push({ name, range, text });
+        const eol = source.includes('\r\n') ? '\r\n' : '\n';
+        const lines = source.split(/\r?\n/);
+        const index = range.startLineNumber - 1;
+        lines[index] = lines[index].slice(0, range.startColumn - 1) +
+            text.replace(/\n/g, eol) + lines[index].slice(range.endColumn - 1);
+        source = lines.join(eol);
+        version++;
+        // Model updates and the page's own snapshot are separate steps.
+        queue.push(() => { frameworkCode = source; });
+        return true;
+    }
+
+    const editor = {
+        getDomNode: () => root,
+        getModel: () => model,
+        pushUndoStop() {},
+        executeEdits: applyEdits,
+    };
+    const models = [model];
+    const editors = [editor];
+    if (secondEditor) {
+        const other = new Element(['.monaco-editor'], { 'data-uri': 'inmemory://model/2' },
+            body, secondEditor === 'visible');
+        const otherModel = { uri: 'inmemory://model/2', getLanguageId: () => 'csharp' };
+        models.push(otherModel);
+        editors.push({ getDomNode: () => other, getModel: () => otherModel });
+    }
+    const editorApi = { getModels: () => models };
+    if (!modelsOnly) editorApi.getEditors = () => editors;
+    const page = exposeMonaco ? { monaco: { editor: editorApi } } : {};
+
     const buttons = {};
     for (const action of ['run', 'submit']) {
-        const button = new Element();
-        button.selector = 'button[data-e2e-locator="console-' + action + '-button"]';
-        button.getAttribute = attr => attr === 'aria-keyshortcuts'
-            ? action === 'run' ? "Meta+'" : 'Meta+Enter'
-            : null;
+        const selectors = ['button, [role="button"]'];
+        if (!mobile) selectors.push('button[data-e2e-locator="console-' + action + '-button"]');
+        const button = new Element(selectors, {
+            'aria-keyshortcuts': action === 'run' ? "Meta+'" : 'Meta+Enter',
+        }, mobile ? panel : body);
+        button.textContent = action === 'run' ? 'Run' : 'Submit';
         button.click = () => {
             const event = { isTrusted: false, target: button };
             listeners.click(event);
             calls.push({ action, source: frameworkCode });
         };
-        buttons[button.selector] = button;
+        buttons[action] = button;
     }
+    const unrelated = new Element(['button, [role="button"]'], {}, body);
+    unrelated.textContent = 'Submit';
+    unrelated.click = () => { calls.push({ action: 'unrelated', source: frameworkCode }); };
+    buttons.unrelated = unrelated;
 
     vm.runInNewContext(script, {
         location,
         Element,
-        document: { querySelector: selector => buttons[selector] ?? null },
-        unsafeWindow: { monaco: { editor: editorApi } },
+        document: { body, querySelectorAll: selector => body.querySelectorAll(selector) },
+        unsafeWindow: page,
+        cloneInto: firefox ? (value, target) => {
+            assert.equal(target, page);
+            clones++;
+            return structuredClone(value);
+        } : undefined,
         GM_registerMenuCommand: (name, callback) => {
             assert.equal(name, 'Insert C# trace helper');
             menu = callback;
@@ -84,6 +156,7 @@ function fixture({ source = initial, language = 'csharp' } = {}) {
         window: {
             alert: message => alerts.push(message),
             setTimeout: callback => queue.push(callback),
+            getComputedStyle: () => ({ visibility: 'visible' }),
             addEventListener: (type, callback, capture) => {
                 assert.equal(capture, true);
                 listeners[type] = callback;
@@ -93,13 +166,14 @@ function fixture({ source = initial, language = 'csharp' } = {}) {
 
     return {
         get source() { return source; },
+        get clones() { return clones; },
         location, calls, alerts, edits,
         disallowEdits: () => { allowsEdits = false; },
         bumpVersion: () => { version++; },
         flush: () => { while (queue.length) queue.shift()(); },
         insert: menu,
         trigger(action, type = 'click', extra = {}) {
-            const button = buttons['button[data-e2e-locator="console-' + action + '-button"]'];
+            const button = buttons[action];
             const event = {
                 isTrusted: true,
                 target: button,
@@ -163,6 +237,45 @@ test('the menu inserts one helper and the Run shortcut enables it', () => {
     browser.trigger('run', 'keydown');
     browser.flush();
     assert.match(browser.calls[0].source, /\/\/ \[System\.Diagnostics\.Conditional/);
+});
+
+test('mobile menu and buttons work with a visible model and no desktop selectors', () => {
+    const browser = fixture({
+        source: 'public class Solution {}', mobile: true, modelsOnly: true,
+        firefox: true, secondEditor: 'hidden',
+    });
+    browser.insert();
+    browser.flush();
+    const inserted = browser.source;
+    assert.ok(inserted.includes(marker));
+
+    assert.equal(browser.trigger('run').prevented, true);
+    browser.flush();
+    assert.deepEqual(browser.calls[0], {
+        action: 'run', source: inserted.replace(marker, '    // ' + marker.trimStart()),
+    });
+
+    assert.equal(browser.trigger('unrelated').prevented, undefined);
+    assert.equal(browser.edits.length, 2);
+    assert.equal(browser.trigger('submit').prevented, true);
+    browser.flush();
+    assert.deepEqual(browser.calls[2], { action: 'submit', source: inserted });
+    assert.equal(browser.clones, 3);
+    assert.ok(browser.edits.every(operation => operation.name === 'model'));
+    assert.deepEqual(browser.alerts, []);
+});
+
+test('ambiguous C# editors stay untouched and a missing Monaco API is reported', () => {
+    const ambiguous = fixture({ mobile: true, secondEditor: 'visible' });
+    ambiguous.insert();
+    assert.equal(ambiguous.edits.length, 0);
+    assert.match(ambiguous.alerts[0], /identify one visible C# editor/);
+    assert.equal(ambiguous.trigger('submit').prevented, undefined);
+
+    const unavailable = fixture({ mobile: true, exposeMonaco: false });
+    unavailable.insert();
+    assert.equal(unavailable.edits.length, 0);
+    assert.match(unavailable.alerts[0], /does not expose the Monaco editor/);
 });
 
 test('duplicate markers or a failed edit cancel the action', () => {
