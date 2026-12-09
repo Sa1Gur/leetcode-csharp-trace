@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LeetCode C# Trace
 // @namespace    https://leetcode.com/
-// @version      0.1.1
+// @version      0.1.2
 // @description  Enable C# trace calls on Run and disable them on Submit.
 // @match        https://leetcode.com/*
 // @run-at       document-start
@@ -20,7 +20,7 @@
     };
     const actions = Object.keys(buttons);
     const buttonSelector = 'button, [role="button"]';
-    const traceLine = /^([\t ]*)(?:\/\/[\t ]*)?(\[System\.Diagnostics\.Conditional\("DEBUG"\)\][\t ]*\/\/[\t ]*lc-trace[\t ]*)$/;
+    const traceLine = /^([\t ]*)(?:\/\/[\t ]*)?(\[System\.Diagnostics\.Conditional\("DEBUG"\)\][\t ]*\/\/[\t ]*lc-trace[\t ]*)$/gm;
     const helper = `static class c
 {
     [System.Diagnostics.Conditional("DEBUG")] // lc-trace
@@ -38,10 +38,7 @@
             window.getComputedStyle(element).visibility === 'visible';
     }
 
-    function solutionEditor() {
-        const api = unsafeWindow.monaco?.editor;
-        if (!isProblemPage() || !api) return null;
-
+    function monacoEditors(api) {
         const editors = Array.from(api.getEditors?.() ?? []);
         const models = Array.from(api.getModels?.() ?? []);
         const candidates = [];
@@ -57,8 +54,87 @@
             // Some layouts expose the model without its standalone editor instance.
             const uri = root.getAttribute('data-uri');
             const model = editor?.getModel() ?? models.find(candidate => candidate.uri.toString() === uri);
-            if (model?.getLanguageId() === 'csharp') candidates.push({ root, editor, model });
+            if (model?.getLanguageId() === 'csharp') {
+                candidates.push({
+                    root,
+                    identity: model,
+                    read: () => model.getValue(),
+                    revision: () => model.getVersionId(),
+                    replace: (from, to, text) => editMonaco(editor, model, from, to, text),
+                });
+            }
         }
+        return candidates;
+    }
+
+    function pageObject(value) {
+        return typeof cloneInto === 'function' ? cloneInto(value, unsafeWindow) : value;
+    }
+
+    function hasCsharpSelector(root) {
+        for (let panel = root.parentElement; panel && panel !== document.body; panel = panel.parentElement) {
+            const language = Array.from(panel.querySelectorAll('[data-e2e-locator="lang-selector-button"]')).filter(isVisible);
+            if (language.length) return language.length === 1 && language[0].textContent.trim() === 'C#';
+
+            const controls = Array.from(panel.querySelectorAll(buttonSelector)).filter(isVisible);
+            if (controls.some(button => button.textContent.trim() === 'C#')) return true;
+        }
+        return false;
+    }
+
+    function codeMirrorEditors() {
+        const candidates = [];
+        for (const root of document.querySelectorAll('.CodeMirror, .cm-editor')) {
+            if (!isVisible(root)) continue;
+
+            if (root.matches('.CodeMirror')) {
+                const editor = (root.wrappedJSObject ?? root).CodeMirror;
+                if (!editor || editor.getOption('readOnly')) continue;
+                const mode = editor.getOption('mode');
+                if (mode !== 'text/x-csharp' && mode !== 'csharp' && !hasCsharpSelector(root)) continue;
+
+                candidates.push({
+                    root,
+                    identity: editor,
+                    read: () => editor.getValue('\n'),
+                    revision: () => editor.changeGeneration(),
+                    replace(from, to, text) {
+                        const before = editor.changeGeneration();
+                        editor.replaceRange(text, editor.posFromIndex(from), editor.posFromIndex(to), '+lc-trace');
+                        return editor.changeGeneration() !== before;
+                    },
+                });
+                continue;
+            }
+
+            const content = root.querySelector('.cm-content[contenteditable="true"]');
+            if (!content || !hasCsharpSelector(root)) continue;
+            const node = content.wrappedJSObject ?? content;
+            // CodeMirror 6 has used both DOM representations for locating its view.
+            const view = node.cmTile?.root?.view ?? node.cmView?.rootView?.view;
+            if (!view?.state?.doc || view.state.readOnly) continue;
+
+            candidates.push({
+                root,
+                identity: view,
+                read: () => view.state.doc.toString(),
+                revision: () => view.state.doc,
+                replace(from, to, text) {
+                    const before = view.state.doc;
+                    const insert = text.replace(/\n/g, view.state.lineBreak);
+                    view.dispatch(pageObject({ changes: { from, to, insert } }));
+                    return view.state.doc !== before;
+                },
+            });
+        }
+        return candidates;
+    }
+
+    function solutionEditor() {
+        if (!isProblemPage()) return null;
+        const api = unsafeWindow.monaco?.editor;
+        const monaco = api ? monacoEditors(api) : [];
+        const candidates = monaco.length ? monaco : codeMirrorEditors();
 
         const desktop = candidates.filter(candidate => candidate.root.closest('#editor'));
         const matching = desktop.length ? desktop : candidates;
@@ -94,23 +170,20 @@
         return null;
     }
 
-    function markedLines(model) {
-        const lines = [];
-        for (let line = 1; line <= model.getLineCount(); line++) {
-            const original = model.getLineContent(line);
-            const match = traceLine.exec(original);
-            if (match) lines.push({ line, original, indent: match[1], attribute: match[2] });
-        }
-        return lines;
+    function markedLines(source) {
+        return Array.from(source.matchAll(traceLine));
     }
 
-    function edit({ editor, model }, line, startColumn, endColumn, text) {
-        const operations = [{
-            range: { startLineNumber: line, startColumn, endLineNumber: line, endColumn },
+    function editMonaco(editor, model, from, to, text) {
+        const start = model.getPositionAt(from);
+        const end = model.getPositionAt(to);
+        const edits = pageObject([{
+            range: {
+                startLineNumber: start.lineNumber, startColumn: start.column,
+                endLineNumber: end.lineNumber, endColumn: end.column,
+            },
             text,
-        }];
-        // Firefox's userscript world needs objects cloned into the page's compartment.
-        const edits = typeof cloneInto === 'function' ? cloneInto(operations, unsafeWindow) : operations;
+        }]);
         if (editor) {
             editor.pushUndoStop();
             const changed = editor.executeEdits('leetcode-csharp-trace', edits);
@@ -134,8 +207,8 @@
     }
 
     function handleAction(event, action, button, solution) {
-        const { model } = solution;
-        const lines = markedLines(model);
+        const source = solution.read();
+        const lines = markedLines(source);
         if (lines.length === 0) return;
 
         event.preventDefault();
@@ -146,16 +219,21 @@
             return;
         }
 
-        const { line, original, indent, attribute } = lines[0];
+        const [original, indent, attribute] = lines[0];
+        const start = lines[0].index;
         const prefix = action === 'run' ? '// ' : '';
         const next = `${indent}${prefix}${attribute}`;
-        if (original !== next && !edit(solution, line, 1, original.length + 1, next)) {
-            report('Could not switch the trace attribute.');
-            return;
+        if (original !== next) {
+            const end = start + original.length;
+            const expected = source.slice(0, start) + next + source.slice(end);
+            if (!solution.replace(start, end, next) || solution.read() !== expected) {
+                report('Could not switch the trace attribute.');
+                return;
+            }
         }
 
         const path = location.pathname;
-        const version = model.getVersionId();
+        const version = solution.revision();
         pending = true;
 
         // Give the page a turn to process Monaco's change event before replaying the click.
@@ -163,8 +241,7 @@
             try {
                 if (location.pathname !== path) return;
                 const current = solutionEditor();
-                if (current?.model !== model || model.getVersionId() !== version ||
-                    model.getLineContent(line) !== next) {
+                if (current?.identity !== solution.identity || current.revision() !== version) {
                     report('The editor changed. Click Run or Submit again.');
                     return;
                 }
@@ -227,24 +304,27 @@
         const solution = solutionEditor();
         if (!solution) {
             if (!isProblemPage()) report('Open a LeetCode problem first.');
-            else if (!unsafeWindow.monaco?.editor) report('The page does not expose the Monaco editor yet. Open the Code panel and try again.');
-            else report('Could not identify one visible C# editor. Check that the Code panel is open and C# is selected.');
+            else {
+                const count = selector => Array.from(document.querySelectorAll(selector)).filter(isVisible).length;
+                const monaco = unsafeWindow.monaco?.editor ? 'available' : 'missing';
+                report('Could not identify one editable C# editor. Open the Code panel and select C#.\n' +
+                    `Monaco API: ${monaco}. Visible editors: Monaco ${count('.monaco-editor')}, ` +
+                    `CodeMirror 5 ${count('.CodeMirror')}, CodeMirror 6 ${count('.cm-editor')}.`);
+            }
             return;
         }
-        const { model } = solution;
-        if (markedLines(model).length) {
+        const source = solution.read();
+        if (markedLines(source).length) {
             report('The marked trace helper is already installed in this solution.');
             return;
         }
-        if (/\bclass\s+c\b/.test(model.getValue())) {
+        if (/\bclass\s+c\b/.test(source)) {
             report('Class c already exists. Add // lc-trace to its fully qualified DEBUG attribute.');
             return;
         }
 
-        const line = model.getLineCount();
-        const column = model.getLineMaxColumn(line);
-        const separator = column === 1 ? '\n' : '\n\n';
-        if (!edit(solution, line, column, column, `${separator}${helper}\n`)) {
+        const separator = !source || source.endsWith('\n') ? '\n' : '\n\n';
+        if (!solution.replace(source.length, source.length, `${separator}${helper}\n`)) {
             report('Could not insert the trace helper.');
         }
     });

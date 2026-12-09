@@ -13,7 +13,7 @@ const initial = ['public class Solution {}', '', ...helper].join('\r\n');
 const traced = initial.replace(marker, '    // ' + marker.trimStart());
 
 function fixture({ source = initial, language = 'csharp', mobile = false, modelsOnly = false,
-    firefox = false, secondEditor = null, exposeMonaco = true } = {}) {
+    firefox = false, secondEditor = null, exposeMonaco = true, codeMirror = null } = {}) {
     let version = 1;
     let frameworkCode = source;
     let allowsEdits = true;
@@ -70,13 +70,17 @@ function fixture({ source = initial, language = 'csharp', mobile = false, models
 
     const body = new Element();
     const panel = new Element(mobile ? [] : ['#editor'], {}, body);
-    const root = new Element(['.monaco-editor'], { 'data-uri': 'inmemory://model/1' }, panel);
+    const rootSelector = codeMirror === 5 ? '.CodeMirror' : codeMirror ? '.cm-editor' : '.monaco-editor';
+    const rootSelectors = codeMirror ? [rootSelector, '.CodeMirror, .cm-editor'] : [rootSelector];
+    const root = new Element(rootSelectors, { 'data-uri': 'inmemory://model/1' }, panel);
+    function positionAt(offset) {
+        const lines = source.slice(0, offset).split(/\r?\n/);
+        return { lineNumber: lines.length, column: lines.at(-1).length + 1 };
+    }
     const model = {
         uri: 'inmemory://model/1',
         getLanguageId: () => language,
-        getLineCount: () => source.split(/\r?\n/).length,
-        getLineContent: line => source.split(/\r?\n/)[line - 1],
-        getLineMaxColumn: line => model.getLineContent(line).length + 1,
+        getPositionAt: positionAt,
         getVersionId: () => version,
         getValue: () => source,
         pushStackElement() {},
@@ -93,11 +97,15 @@ function fixture({ source = initial, language = 'csharp', mobile = false, models
         const index = range.startLineNumber - 1;
         lines[index] = lines[index].slice(0, range.startColumn - 1) +
             text.replace(/\n/g, eol) + lines[index].slice(range.endColumn - 1);
-        source = lines.join(eol);
+        setSource(lines.join(eol));
+        return true;
+    }
+
+    function setSource(next) {
+        source = next;
         version++;
         // Model updates and the page's own snapshot are separate steps.
         queue.push(() => { frameworkCode = source; });
-        return true;
     }
 
     const editor = {
@@ -117,7 +125,33 @@ function fixture({ source = initial, language = 'csharp', mobile = false, models
     }
     const editorApi = { getModels: () => models };
     if (!modelsOnly) editorApi.getEditors = () => editors;
-    const page = exposeMonaco ? { monaco: { editor: editorApi } } : {};
+    const page = exposeMonaco && !codeMirror ? { monaco: { editor: editorApi } } : {};
+
+    if (codeMirror) {
+        const control = new Element(['[data-e2e-locator="lang-selector-button"]'], {}, panel);
+        control.textContent = language === 'csharp' ? 'C#' : 'Python';
+    }
+    if (codeMirror === 5) {
+        root.wrappedJSObject = { CodeMirror: {
+            getOption: name => name === 'mode' ? 'text/plain' : false,
+            getValue: () => source,
+            changeGeneration: () => version,
+            posFromIndex: offset => offset,
+            replaceRange: (text, from, to) => setSource(source.slice(0, from) + text + source.slice(to)),
+        } };
+    } else if (codeMirror) {
+        const content = new Element(['.cm-content[contenteditable="true"]'], {}, root);
+        const view = {
+            state: { doc: { toString: () => source }, lineBreak: '\n' },
+            dispatch({ changes: { from, to, insert } }) {
+                setSource(source.slice(0, from) + insert + source.slice(to));
+                this.state.doc = { toString: () => source };
+            },
+        };
+        content.wrappedJSObject = codeMirror === 'legacy-6'
+            ? { cmView: { rootView: { view } } }
+            : { cmTile: { root: { view } } };
+    }
 
     const buttons = {};
     for (const action of ['run', 'submit']) {
@@ -269,13 +303,39 @@ test('ambiguous C# editors stay untouched and a missing Monaco API is reported',
     const ambiguous = fixture({ mobile: true, secondEditor: 'visible' });
     ambiguous.insert();
     assert.equal(ambiguous.edits.length, 0);
-    assert.match(ambiguous.alerts[0], /identify one visible C# editor/);
+    assert.match(ambiguous.alerts[0], /identify one editable C# editor/);
     assert.equal(ambiguous.trigger('submit').prevented, undefined);
 
     const unavailable = fixture({ mobile: true, exposeMonaco: false });
     unavailable.insert();
     assert.equal(unavailable.edits.length, 0);
-    assert.match(unavailable.alerts[0], /does not expose the Monaco editor/);
+    assert.match(unavailable.alerts[0], /Monaco API: missing.*Monaco 1, CodeMirror 5 0, CodeMirror 6 0/);
+});
+
+test('CodeMirror 5 and 6 support the menu, Run and Submit without a Monaco global', () => {
+    for (const codeMirror of [5, 6, 'legacy-6']) {
+        const browser = fixture({ source: 'public class Solution {}', mobile: true, codeMirror, firefox: true });
+        browser.insert();
+        browser.flush();
+        const inserted = browser.source;
+        assert.ok(inserted.includes(marker));
+
+        browser.trigger('run');
+        browser.flush();
+        browser.trigger('submit');
+        browser.flush();
+        assert.deepEqual(browser.calls, [
+            { action: 'run', source: inserted.replace(marker, '    // ' + marker.trimStart()) },
+            { action: 'submit', source: inserted },
+        ]);
+        assert.deepEqual(browser.alerts, []);
+        if (codeMirror !== 5) assert.equal(browser.clones, 3);
+    }
+
+    const python = fixture({ mobile: true, codeMirror: 6, language: 'python' });
+    python.insert();
+    assert.equal(python.source, initial);
+    assert.equal(python.trigger('submit').prevented, undefined);
 });
 
 test('duplicate markers or a failed edit cancel the action', () => {
